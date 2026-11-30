@@ -1,0 +1,236 @@
+
+name: Windows US IP + Tailscale + RDP + Downloads
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-runner:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+
+      # 1. Download repository files
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # 2. Verify US public IP
+      - name: Verify US IP Address
+        shell: pwsh
+        run: |
+          Write-Host "Checking public IP..."
+
+          $info = Invoke-RestMethod -Uri "https://ipinfo.io/json"
+
+          Write-Host "Public IP: $($info.ip)"
+          Write-Host "City: $($info.city)"
+          Write-Host "Region: $($info.region)"
+          Write-Host "Country: $($info.country)"
+
+          if ($info.country -ne "US") {
+              throw "Runner is not using a US IP!"
+          }
+
+          Write-Host "US IP verified successfully!"
+
+      # 3. Configure Remote Desktop
+      - name: Configure RDP
+        shell: pwsh
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Keep Network Level Authentication enabled
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+
+          # Keep the secure RDP security layer
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 2 -Force
+
+          # Allow RDP only from Tailscale IP range
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+
+          netsh advfirewall firewall add rule `
+            name="RDP-Tailscale" `
+            dir=in `
+            action=allow `
+            protocol=TCP `
+            localport=3389 `
+            remoteip=100.64.0.0/10
+
+          Start-Service TermService
+
+          Write-Host "RDP configured."
+
+      # 4. Create RDP user
+      - name: Create RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if (-not $env:RDP_PASSWORD) {
+              throw "RDP_PASSWORD secret is missing!"
+          }
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -AccountNeverExpires
+          }
+          else {
+              Set-LocalUser -Name "RDP" -Password $securePass
+          }
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user created or updated."
+
+      # 5. Install Tailscale
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installerPath`" /qn /norestart" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed."
+          }
+
+          Remove-Item $installerPath -Force
+
+          Write-Host "Tailscale installed."
+
+      # 6. Connect Tailscale
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if (-not $env:TAILSCALE_AUTHKEY) {
+              throw "TAILSCALE_AUTHKEY secret is missing!"
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $ts up `
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+              $tsIP = (& $ts ip -4 | Select-Object -First 1).Trim()
+
+              if ($tsIP) {
+                  break
+              }
+
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+              throw "Tailscale IP was not assigned."
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale IP: $tsIP"
+
+      # 7. Verify RDP
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $result = Test-NetConnection `
+            -ComputerName 127.0.0.1 `
+            -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+              throw "RDP port 3389 is not accessible locally."
+          }
+
+          Write-Host "RDP service is listening."
+
+      # 8. Download Downloads.bat
+      - name: Install Downloads.bat
+        shell: pwsh
+        run: |
+          $startupPath = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+
+          if (-not (Test-Path $startupPath)) {
+              New-Item -ItemType Directory `
+                -Path $startupPath -Force | Out-Null
+          }
+
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+
+          $downloadPath = Join-Path $startupPath "Downloads.bat"
+
+          Invoke-WebRequest `
+            -Uri $downloadUrl `
+            -OutFile $downloadPath
+
+          if (-not (Test-Path $downloadPath)) {
+              throw "Downloads.bat download failed."
+          }
+
+          Write-Host "Downloads.bat installed in Startup."
+          Write-Host "It will run at the next interactive login."
+
+      # 9. Run your own script
+      - name: Run My Script
+        shell: pwsh
+        run: |
+          Write-Host "Windows runner is ready."
+          Write-Host "US IP:"
+
+          Invoke-RestMethod "https://ipinfo.io/json" |
+            Select-Object ip, city, region, country |
+            Format-List
+
+          # Put your own PowerShell script command here.
+          # Example:
+          # .\my-script.ps1
+
+      # 10. Keep runner alive
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "========== RDP ACCESS =========="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Port: 3389"
+          Write-Host "Username: RDP"
+          Write-Host "Password: Use your GitHub secret"
+          Write-Host "================================"
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] Windows Runner Active"
+              Start-Sleep -Seconds 300
+          }
