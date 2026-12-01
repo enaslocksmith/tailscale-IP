@@ -12,7 +12,7 @@ jobs:
 
     steps:
       - name: Check Windows
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Runner connection successful!"
           Write-Host "Computer name:"
@@ -26,7 +26,7 @@ jobs:
           whoami
 
       - name: Check Runner Workspace
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "Workspace:"
           Write-Host $env:GITHUB_WORKSPACE
