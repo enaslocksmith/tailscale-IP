@@ -1,0 +1,34 @@
+
+name: Test Windows Runner
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-runner:
+    name: Verify Windows Runner
+    runs-on: [self-hosted, windows, x64, us-vm]
+    timeout-minutes: 5
+
+    steps:
+      - name: Check Windows
+        shell: pwsh
+        run: |
+          Write-Host "Runner connection successful!"
+          Write-Host "Computer name:"
+          hostname
+
+          Write-Host "Windows version:"
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, Version
+
+          Write-Host "Current user:"
+          whoami
+
+      - name: Check Runner Workspace
+        shell: pwsh
+        run: |
+          Write-Host "Workspace:"
+          Write-Host $env:GITHUB_WORKSPACE
+
+          Write-Host "Runner test completed successfully."
